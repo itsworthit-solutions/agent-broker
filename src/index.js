@@ -62,9 +62,29 @@ const INBOX_TTL = 7 * 24 * 3600; // inbox messages (and the pending flag) expire
 
 // Per-agent "has mail" flag so /peek needs one KV get instead of a list.
 // Rewritten on every post, so its TTL always outlasts the newest message.
-const setPending = (env, agent) => env.INBOX.put(pendingKey(agent), "1", { expirationTtl: INBOX_TTL });
+// KV takes one write per second per key and throws on a faster one, so a write
+// that fails is tried once more after that second.
+async function setPending(env, agent) {
+  const put = () => env.INBOX.put(pendingKey(agent), "1", { expirationTtl: INBOX_TTL });
+  try {
+    await put();
+  } catch {
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await put();
+  }
+}
 const newId = () => `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
 const cleanAgent = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32) || "unknown";
+
+// Stores one message and returns its id. The caller sets the pending flag after
+// its last message: set earlier, an ack in between could clear it.
+async function storeMessage(env, agent, { from, type, text }) {
+  const id = newId();
+  await env.INBOX.put(inboxKey(agent, id), JSON.stringify({ id, from, type, text, ts: Date.now() }), {
+    expirationTtl: INBOX_TTL,
+  });
+  return id;
+}
 
 // ---------------- inbox routes ----------------
 
@@ -75,16 +95,10 @@ async function postMessage(req, env, agent) {
   } catch {
     return json({ ok: false, error: "invalid JSON" }, 400);
   }
-  const id = newId();
-  const msg = {
-    id,
+  const id = await storeMessage(env, agent, {
     from: String(body.from || "unknown").slice(0, 64),
     type: String(body.type || "note").slice(0, 32),
     text: String(body.text || "").slice(0, 4000),
-    ts: Date.now(),
-  };
-  await env.INBOX.put(inboxKey(agent, id), JSON.stringify(msg), {
-    expirationTtl: INBOX_TTL,
   });
   await setPending(env, agent);
   return json({ ok: true, id });
@@ -204,17 +218,35 @@ export function replyFingerprint(reply, note) {
   return `${reply || ""}\u0000${note || ""}`;
 }
 
+// Dedupe state of a pass: {pageId: marker}. `raw` is what KV holds, so that
+// saveState writes only a change: an idle run must not spend the daily writes.
+async function loadState(env, key) {
+  const raw = await env.INBOX.get(key);
+  try {
+    return { raw, state: JSON.parse(raw || "{}") };
+  } catch {
+    return { raw, state: {} };
+  }
+}
+
+async function saveState(env, key, state, raw) {
+  const next = JSON.stringify(state);
+  if (next !== raw) await env.INBOX.put(key, next);
+}
+
+// One agent's failed delivery must not stop the others, or keep the state of
+// what was delivered from being saved (that would send it again every run).
+function deliveryFailed(summary, pass, agent, e) {
+  summary.ok = false;
+  summary.errors.push(`${pass}: ${agent}: ${String((e && e.message) || e).slice(0, 300)}`);
+}
+
 async function watchQueued(env, summary) {
   const data = await notionQuery(env, { property: "Status", select: { equals: "Queued" } });
   const results = data.results || [];
   summary.checked = results.length;
 
-  let notified = {};
-  try {
-    notified = JSON.parse((await env.INBOX.get("watcher:notified")) || "{}");
-  } catch {
-    notified = {};
-  }
+  const { raw, state: notified } = await loadState(env, "watcher:notified");
 
   const stillQueued = new Set();
   const byOwner = {};
@@ -231,19 +263,17 @@ async function watchQueued(env, summary) {
   for (const [owner, rows] of Object.entries(byOwner)) {
     const agent = cleanAgent(owner);
     const lines = rows.map((r) => `- [${r.priority || "?"}] ${r.title}`.slice(0, 200));
-    const id = newId();
-    await env.INBOX.put(
-      inboxKey(agent, id),
-      JSON.stringify({
-        id,
+    try {
+      await storeMessage(env, agent, {
         from: "watcher",
         type: "queue",
         text: `${rows.length} queued row(s) waiting:\n${lines.join("\n")}`.slice(0, 4000),
-        ts: Date.now(),
-      }),
-      { expirationTtl: INBOX_TTL }
-    );
-    await setPending(env, agent);
+      });
+      await setPending(env, agent);
+    } catch (e) {
+      deliveryFailed(summary, "queued", agent, e);
+      continue;
+    }
     for (const r of rows) notified[r.id] = Date.now();
     summary.notified.push({ owner, count: rows.length });
   }
@@ -251,7 +281,7 @@ async function watchQueued(env, summary) {
   for (const id of Object.keys(notified)) {
     if (!stillQueued.has(id)) delete notified[id];
   }
-  await env.INBOX.put("watcher:notified", JSON.stringify(notified));
+  await saveState(env, "watcher:notified", notified, raw);
 }
 
 // One message per new reply, to the Owner's inbox. Dedupe state lives in
@@ -263,15 +293,10 @@ async function watchReplies(env, summary) {
   const results = data.results || [];
   summary.repliesChecked = results.length;
 
-  let seen = {};
-  try {
-    seen = JSON.parse((await env.INBOX.get("watcher:replies")) || "{}");
-  } catch {
-    seen = {};
-  }
+  const { raw, state: seen } = await loadState(env, "watcher:replies");
 
   const open = new Set();
-  const counts = {};
+  const byAgent = {};
   for (const page of results) {
     const p = page.properties || {};
     open.add(page.id);
@@ -288,28 +313,35 @@ async function watchReplies(env, summary) {
       continue;
     }
     const title = p.Task && p.Task.title ? plainText(p.Task.title) : "(untitled)";
-    const id = newId();
-    await env.INBOX.put(
-      inboxKey(agent, id),
-      JSON.stringify({
-        id,
-        from: "watcher",
-        type: "reply",
-        text: JSON.stringify({ type: "reply", row: page.url || page.id, task: title.slice(0, 200), reply }),
-        ts: Date.now(),
-      }),
-      { expirationTtl: INBOX_TTL }
-    );
-    await setPending(env, agent);
-    seen[page.id] = fp;
-    counts[agent] = (counts[agent] || 0) + 1;
+    const text = JSON.stringify({ type: "reply", row: page.url || page.id, task: title.slice(0, 200), reply });
+    (byAgent[agent] = byAgent[agent] || []).push({ id: page.id, fp, text });
+  }
+
+  for (const [agent, replies] of Object.entries(byAgent)) {
+    const stored = [];
+    try {
+      for (const r of replies) {
+        await storeMessage(env, agent, { from: "watcher", type: "reply", text: r.text });
+        stored.push(r);
+      }
+    } catch (e) {
+      deliveryFailed(summary, "replies", agent, e);
+    }
+    if (!stored.length) continue;
+    try {
+      await setPending(env, agent);
+    } catch (e) {
+      deliveryFailed(summary, "replies", agent, e);
+      continue;
+    }
+    for (const r of stored) seen[r.id] = r.fp;
+    summary.replies.push({ agent, count: stored.length });
   }
 
   for (const id of Object.keys(seen)) {
     if (!open.has(id)) delete seen[id];
   }
-  await env.INBOX.put("watcher:replies", JSON.stringify(seen));
-  for (const [agent, count] of Object.entries(counts)) summary.replies.push({ agent, count });
+  await saveState(env, "watcher:replies", seen, raw);
 }
 
 async function runWatcher(env) {
